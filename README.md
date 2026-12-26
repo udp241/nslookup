@@ -16,7 +16,7 @@ nsl -t TXT -s 1.1.1.1 cloudflare.com
 nsl -x 8.8.8.8
 ```
 
-record types: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A, AAAA for ipv6 addresses)
+record types: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A and AAAA)
 
 run it with no args for interactive mode. `set type=<TYPE>` changes the type, `server <ip>` changes the dns server, `exit` quits.
 
