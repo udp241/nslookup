@@ -285,9 +285,17 @@ static int server_list(const char* server, IP4_ARRAY* list, PIP4_ARRAY* out) {
         memset(list, 0, sizeof(*list));
         list->AddrCount = 1;
         list->AddrArray[0] = inet_addr(server);
-        if (list->AddrArray[0] == INADDR_NONE) {
-            fprintf(stderr, C_RED "[!] invalid dns server address: %s" C_RESET "\n", server);
-            return -1;
+        if (list->AddrArray[0] == INADDR_NONE && strcmp(server, "255.255.255.255") != 0) {
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            if (getaddrinfo(server, NULL, &hints, &res) != 0 || !res) {
+                fprintf(stderr, C_RED "[!] could not resolve dns server: %s" C_RESET "\n", server);
+                return -1;
+            }
+            list->AddrArray[0] = ((struct sockaddr_in*)res->ai_addr)->sin_addr.s_addr;
+            freeaddrinfo(res);
         }
         *out = list;
     }
@@ -456,6 +464,8 @@ static int is_ip_literal(const char* host) {
     return inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1;
 }
 
+static int reverse_lookup(const char* ip, const char* server);
+
 static int do_query(const char* host, WORD type, const char* server) {
     IP4_ARRAY srv_list;
     PIP4_ARRAY srv_ptr = NULL;
@@ -465,6 +475,10 @@ static int do_query(const char* host, WORD type, const char* server) {
     g_na = g_naaaa = g_ncname = 0;
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
+
+    if (type == DNS_TYPE_PTR && is_ip_literal(host)) {
+        return reverse_lookup(host, server);
+    }
 
     if (type != 0) {
         print_query_header(host, server);
@@ -535,14 +549,19 @@ static int do_query(const char* host, WORD type, const char* server) {
 }
 
 static int reverse_lookup(const char* ip, const char* server) {
-    unsigned int a, b, c, d;
-    if (sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
-        a > 255 || b > 255 || c > 255 || d > 255) {
-        fprintf(stderr, C_RED "[!] invalid ipv4 address for reverse lookup" C_RESET "\n");
+    struct in_addr a4;
+    struct in6_addr a6;
+    char arpa[80];
+
+    if (inet_pton(AF_INET, ip, &a4) == 1) {
+        const unsigned char* b = (const unsigned char*)&a4;
+        snprintf(arpa, sizeof(arpa), "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
+    } else if (inet_pton(AF_INET6, ip, &a6) == 1) {
+        reverse_name(ip, 1, arpa, sizeof(arpa));
+    } else {
+        fprintf(stderr, C_RED "[!] invalid ip address for reverse lookup" C_RESET "\n");
         return -1;
     }
-    char arpa[64];
-    snprintf(arpa, sizeof(arpa), "%u.%u.%u.%u.in-addr.arpa", d, c, b, a);
     return do_query(arpa, DNS_TYPE_PTR, server);
 }
 
@@ -553,7 +572,7 @@ static void print_usage(const char* prog) {
     printf(C_BOLD "Options:" C_RESET "\n");
     printf("  " C_CYAN "-t <type>" C_RESET "    record type: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A and AAAA)\n");
     printf("  " C_CYAN "-s <server>" C_RESET "  custom dns server (default: system)\n");
-    printf("  " C_CYAN "-x <ip>" C_RESET "      reverse lookup (PTR) for an ipv4 address\n");
+    printf("  " C_CYAN "-x <ip>" C_RESET "      reverse lookup (PTR) for an ipv4 or ipv6 address\n");
     printf("  " C_CYAN "-h" C_RESET "           this help\n\n");
     printf(C_BOLD "Interactive commands:" C_RESET "\n");
     printf("  " C_CYAN "set type=<TYPE>" C_RESET "  change record type for next queries\n");
@@ -595,9 +614,16 @@ static void interactive(WORD start_type, const char* start_server) {
         }
 
         if (_strnicmp(p, "set type=", 9) == 0) {
-            WORD t = type_from_name(p + 9);
+            char tname[32];
+            const char* tv = p + 9;
+            size_t tn;
+            while (*tv == ' ' || *tv == '\t') tv++;
+            snprintf(tname, sizeof(tname), "%s", tv);
+            tn = strlen(tname);
+            while (tn > 0 && (tname[tn-1] == ' ' || tname[tn-1] == '\t')) tname[--tn] = 0;
+            WORD t = type_from_name(tname);
             if (t == 0) {
-                fprintf(stderr, C_RED "  [!] unknown type: %s" C_RESET "\n", p + 9);
+                fprintf(stderr, C_RED "  [!] unknown type: %s" C_RESET "\n", tname);
             } else {
                 cur_type = t;
                 printf(C_DIM "  type set to " C_RESET C_BOLD "%s" C_RESET "\n",
@@ -608,11 +634,18 @@ static void interactive(WORD start_type, const char* start_server) {
 
         if (_strnicmp(p, "server ", 7) == 0) {
             const char* s = p + 7;
-            while (*s == ' ') s++;
-            if (inet_addr(s) == INADDR_NONE) {
-                fprintf(stderr, C_RED "  [!] invalid server ip: %s" C_RESET "\n", s);
-            } else {
-                strncpy(cur_server, s, sizeof(cur_server) - 1);
+            char server_buf[64];
+            size_t sn;
+            IP4_ARRAY srv_check;
+            PIP4_ARRAY srv_out = NULL;
+            while (*s == ' ' || *s == '\t') s++;
+            snprintf(server_buf, sizeof(server_buf), "%s", s);
+            sn = strlen(server_buf);
+            while (sn > 0 && (server_buf[sn-1] == ' ' || server_buf[sn-1] == '\t')) server_buf[--sn] = 0;
+            if (!server_buf[0]) {
+                fprintf(stderr, C_RED "  [!] missing dns server" C_RESET "\n");
+            } else if (server_list(server_buf, &srv_check, &srv_out) == 0) {
+                snprintf(cur_server, sizeof(cur_server), "%s", server_buf);
                 printf(C_DIM "  server set to " C_RESET C_BOLD "%s" C_RESET "\n", cur_server);
             }
             continue;
