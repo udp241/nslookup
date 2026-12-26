@@ -7,8 +7,10 @@
 #include <windows.h>
 #include <windns.h>
 
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "dnsapi.lib")
+#endif
 
 
 #define C_RESET   "\x1b[0m"
@@ -41,7 +43,6 @@ static void pause_if_standalone(void) {
     if (!launched_standalone()) return;
     printf("\n" C_DIM "Press any key to close..." C_RESET);
     fflush(stdout);
-
     while (_kbhit()) (void)_getch();
     (void)_getch();
     printf("\n");
@@ -93,21 +94,72 @@ static const char* name_from_type(WORD t) {
     return "?";
 }
 
+static int scheme_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+}
 
-static const char* dns_status_str(DNS_STATUS s) {
-    switch (s) {
-        case 0:                          return "success";
-        case DNS_ERROR_RCODE_FORMAT_ERROR:  return "format error";
-        case DNS_ERROR_RCODE_SERVER_FAILURE:return "server failure";
-        case DNS_ERROR_RCODE_NAME_ERROR:    return "host not found (NXDOMAIN)";
-        case DNS_ERROR_RCODE_NOT_IMPLEMENTED:return "not implemented";
-        case DNS_ERROR_RCODE_REFUSED:       return "query refused";
-        case DNS_INFO_NO_RECORDS:           return "no records of that type";
-        case DNS_ERROR_NO_DNS_SERVERS:      return "no dns servers configured";
-        case DNS_ERROR_RCODE_NXRRSET:       return "no such record set";
-        case ERROR_TIMEOUT:                 return "request timed out";
-        default:                            return "unknown error";
+
+static void normalize_target(const char* in, char* out, size_t outsz) {
+    char buf[1024];
+    size_t n = 0;
+
+    while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+    while (in[n] && n + 1 < sizeof(buf)) { buf[n] = in[n]; n++; }
+    buf[n] = 0;
+    while (n > 0 && (buf[n-1] == ' ' || buf[n-1] == '\t' || buf[n-1] == '\r' || buf[n-1] == '\n'))
+        buf[--n] = 0;
+
+    if (n >= 2 && ((buf[0] == '"' && buf[n-1] == '"') || (buf[0] == '\'' && buf[n-1] == '\''))) {
+        memmove(buf, buf + 1, n - 2);
+        n -= 2;
+        buf[n] = 0;
+        while (n > 0 && (buf[n-1] == ' ' || buf[n-1] == '\t')) buf[--n] = 0;
+        size_t lead = 0;
+        while (buf[lead] == ' ' || buf[lead] == '\t') lead++;
+        if (lead) memmove(buf, buf + lead, n - lead + 1);
     }
+
+    char* p = buf;
+
+    const char* sep = strstr(p, "://");
+    if (sep && sep != p) {
+        int ok = scheme_char(*p) && !(*p >= '0' && *p <= '9');
+        for (const char* q = p + 1; ok && q < sep; q++) ok = scheme_char(*q);
+        if (ok) p = (char*)sep + 3;
+    } else if (p[0] == '/' && p[1] == '/') {
+        p += 2;
+    }
+
+    p[strcspn(p, "/?#\\\\")] = 0;
+
+    char* at = strrchr(p, '@');
+    if (at) p = at + 1;
+
+    char host[1024];
+    size_t h = 0;
+    if (*p == '[') {
+        p++;
+        while (*p && *p != ']') host[h++] = *p++;
+    } else {
+        int colons = 0;
+        for (char* q = p; *q; q++) if (*q == ':') colons++;
+        if (colons == 1) {
+            char* colon = strchr(p, ':');
+            int port = 1;
+            for (char* q = colon + 1; *q; q++)
+                if (*q < '0' || *q > '9') { port = 0; break; }
+            if (port) *colon = 0;
+        }
+        while (*p) host[h++] = *p++;
+    }
+    host[h] = 0;
+
+    while (h > 1 && host[h-1] == '.') host[--h] = 0;
+
+    if (h >= outsz) h = outsz - 1;
+    memcpy(out, host, h);
+    out[h] = 0;
 }
 
 
@@ -196,9 +248,15 @@ static void print_record(PDNS_RECORD r) {
 }
 
 
+static WORD default_type_for(const char* host, WORD type) {
+    struct in6_addr a6;
+    if (type == DNS_TYPE_A && inet_pton(AF_INET6, host, &a6) == 1) return DNS_TYPE_AAAA;
+    return type;
+}
+
+
 static int do_query(const char* host, WORD type, const char* server) {
     PDNS_RECORD records = NULL;
-
 
     IP4_ARRAY srv_list;
     PIP4_ARRAY srv_ptr = NULL;
@@ -271,7 +329,7 @@ static int reverse_lookup(const char* ip, const char* server) {
 
 static void print_usage(const char* prog) {
     printf(C_BOLD "Usage:" C_RESET "\n");
-    printf("  %s " C_DIM "[options] " C_RESET "<host>" C_DIM " [server]" C_RESET "\n");
+    printf("  %s " C_DIM "[options] " C_RESET "<host>" C_DIM " [server]" C_RESET "\n", prog);
     printf("  %s " C_DIM "(no args = interactive mode, like real nslookup)" C_RESET "\n\n", prog);
     printf(C_BOLD "Options:" C_RESET "\n");
     printf("  " C_CYAN "-t <type>" C_RESET "    record type: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A)\n");
@@ -284,6 +342,7 @@ static void print_usage(const char* prog) {
     printf("  " C_CYAN "exit" C_RESET " / " C_CYAN "quit" C_RESET "  leave the prompt\n\n");
     printf(C_DIM "Examples:\n");
     printf("  %s google.com\n", prog);
+    printf("  %s https://google.com/search?q=test\n", prog);
     printf("  %s -t MX rhino.gg\n", prog);
     printf("  %s -t TXT -s 1.1.1.1 cloudflare.com\n", prog);
     printf("  %s -x 8.8.8.8\n" C_RESET, prog);
@@ -304,7 +363,6 @@ static void interactive(WORD start_type, const char* start_server) {
         if (!fgets(line, sizeof(line), stdin)) break;
         line[strcspn(line, "\r\n")] = 0;
 
-
         char* p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) continue;
@@ -318,7 +376,6 @@ static void interactive(WORD start_type, const char* start_server) {
             continue;
         }
 
-
         if (_strnicmp(p, "set type=", 9) == 0) {
             WORD t = type_from_name(p + 9);
             if (t == 0) {
@@ -330,7 +387,6 @@ static void interactive(WORD start_type, const char* start_server) {
             }
             continue;
         }
-
 
         if (_strnicmp(p, "server ", 7) == 0) {
             const char* s = p + 7;
@@ -344,8 +400,9 @@ static void interactive(WORD start_type, const char* start_server) {
             continue;
         }
 
-
-        do_query(p, cur_type, *cur_server ? cur_server : NULL);
+        char target[512];
+        normalize_target(p, target, sizeof(target));
+        if (*target) do_query(target, default_type_for(target, cur_type), *cur_server ? cur_server : NULL);
     }
 }
 
@@ -406,12 +463,21 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    char target[512];
+
     int rc = 0;
     if (do_reverse) {
-        rc = reverse_lookup(reverse_ip, server);
+        normalize_target(reverse_ip, target, sizeof(target));
+        rc = reverse_lookup(target, server);
         pause_if_standalone();
     } else if (host) {
-        rc = do_query(host, type, server);
+        normalize_target(host, target, sizeof(target));
+        if (!*target) {
+            fprintf(stderr, C_RED "[!] no host found in: %s" C_RESET "\n", host);
+            rc = -1;
+        } else {
+            rc = do_query(target, default_type_for(target, type), server);
+        }
         pause_if_standalone();
     } else {
         interactive(type, server);
