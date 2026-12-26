@@ -1,0 +1,422 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <conio.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <windns.h>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "dnsapi.lib")
+
+
+#define C_RESET   "\x1b[0m"
+#define C_BOLD    "\x1b[1m"
+#define C_DIM     "\x1b[2m"
+#define C_RED     "\x1b[38;5;203m"
+#define C_GREEN   "\x1b[38;5;120m"
+#define C_YELLOW  "\x1b[38;5;221m"
+#define C_BLUE    "\x1b[38;5;111m"
+#define C_CYAN    "\x1b[38;5;87m"
+#define C_MAGENTA "\x1b[38;5;213m"
+#define C_GRAY    "\x1b[38;5;245m"
+
+static void enable_vt_mode(void) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (!GetConsoleMode(h, &mode)) return;
+    SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+
+static int launched_standalone(void) {
+    DWORD pids[4];
+    DWORD n = GetConsoleProcessList(pids, 4);
+    return (n <= 1);
+}
+
+static void pause_if_standalone(void) {
+    if (!launched_standalone()) return;
+    printf("\n" C_DIM "Press any key to close..." C_RESET);
+    fflush(stdout);
+
+    while (_kbhit()) (void)_getch();
+    (void)_getch();
+    printf("\n");
+}
+
+static void print_title_border(const char* title) {
+    int border_length = 70;
+    int title_length = (int)strlen(title);
+    int padding = (border_length - title_length - 2) / 2;
+    printf(C_CYAN);
+    for (int i = 0; i < border_length; i++) printf("*");
+    printf("\n*");
+    for (int i = 0; i < padding; i++) printf(" ");
+    printf(C_BOLD "%s" C_RESET C_CYAN, title);
+    for (int i = 0; i < (border_length - title_length - padding - 2); i++) printf(" ");
+    printf("*\n");
+    for (int i = 0; i < border_length; i++) printf("*");
+    printf(C_RESET "\n");
+}
+
+
+static struct {
+    const char* name;
+    WORD        type;
+} g_types[] = {
+    { "A",     DNS_TYPE_A     },
+    { "AAAA",  DNS_TYPE_AAAA  },
+    { "MX",    DNS_TYPE_MX    },
+    { "NS",    DNS_TYPE_NS    },
+    { "TXT",   DNS_TYPE_TEXT  },
+    { "CNAME", DNS_TYPE_CNAME },
+    { "SOA",   DNS_TYPE_SOA   },
+    { "PTR",   DNS_TYPE_PTR   },
+    { "SRV",   DNS_TYPE_SRV   },
+    { NULL,    0              }
+};
+
+static WORD type_from_name(const char* s) {
+    for (int i = 0; g_types[i].name; i++) {
+        if (_stricmp(s, g_types[i].name) == 0) return g_types[i].type;
+    }
+    return 0;
+}
+
+static const char* name_from_type(WORD t) {
+    for (int i = 0; g_types[i].name; i++) {
+        if (g_types[i].type == t) return g_types[i].name;
+    }
+    return "?";
+}
+
+
+static const char* dns_status_str(DNS_STATUS s) {
+    switch (s) {
+        case 0:                          return "success";
+        case DNS_ERROR_RCODE_FORMAT_ERROR:  return "format error";
+        case DNS_ERROR_RCODE_SERVER_FAILURE:return "server failure";
+        case DNS_ERROR_RCODE_NAME_ERROR:    return "host not found (NXDOMAIN)";
+        case DNS_ERROR_RCODE_NOT_IMPLEMENTED:return "not implemented";
+        case DNS_ERROR_RCODE_REFUSED:       return "query refused";
+        case DNS_INFO_NO_RECORDS:           return "no records of that type";
+        case DNS_ERROR_NO_DNS_SERVERS:      return "no dns servers configured";
+        case DNS_ERROR_RCODE_NXRRSET:       return "no such record set";
+        case ERROR_TIMEOUT:                 return "request timed out";
+        default:                            return "unknown error";
+    }
+}
+
+
+static void print_record(PDNS_RECORD r) {
+    char addr[INET6_ADDRSTRLEN];
+
+    switch (r->wType) {
+        case DNS_TYPE_A: {
+            struct in_addr a;
+            a.S_un.S_addr = r->Data.A.IpAddress;
+            inet_ntop(AF_INET, &a, addr, sizeof(addr));
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " " C_GREEN "%s" C_RESET "\n",
+                   r->pName, "A", r->dwTtl, addr);
+            break;
+        }
+        case DNS_TYPE_AAAA: {
+            inet_ntop(AF_INET6, &r->Data.AAAA.Ip6Address, addr, sizeof(addr));
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " " C_GREEN "%s" C_RESET "\n",
+                   r->pName, "AAAA", r->dwTtl, addr);
+            break;
+        }
+        case DNS_TYPE_CNAME:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " -> " C_YELLOW "%s" C_RESET "\n",
+                   r->pName, "CNAME", r->dwTtl, r->Data.CNAME.pNameHost);
+            break;
+        case DNS_TYPE_MX:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " pref=" C_MAGENTA "%-4u" C_RESET
+                   " " C_YELLOW "%s" C_RESET "\n",
+                   r->pName, "MX", r->dwTtl,
+                   r->Data.MX.wPreference, r->Data.MX.pNameExchange);
+            break;
+        case DNS_TYPE_NS:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " " C_YELLOW "%s" C_RESET "\n",
+                   r->pName, "NS", r->dwTtl, r->Data.NS.pNameHost);
+            break;
+        case DNS_TYPE_PTR:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " " C_YELLOW "%s" C_RESET "\n",
+                   r->pName, "PTR", r->dwTtl, r->Data.PTR.pNameHost);
+            break;
+        case DNS_TYPE_TEXT: {
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET " ",
+                   r->pName, "TXT", r->dwTtl);
+            for (DWORD i = 0; i < r->Data.TXT.dwStringCount; i++) {
+                printf(C_GREEN "\"%s\"" C_RESET, r->Data.TXT.pStringArray[i]);
+                if (i + 1 < r->Data.TXT.dwStringCount) printf(" ");
+            }
+            printf("\n");
+            break;
+        }
+        case DNS_TYPE_SOA:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%lu" C_RESET "\n", r->pName, "SOA", r->dwTtl);
+            printf("    " C_DIM "primary :" C_RESET " " C_YELLOW "%s" C_RESET "\n",
+                   r->Data.SOA.pNamePrimaryServer);
+            printf("    " C_DIM "mailbox :" C_RESET " " C_YELLOW "%s" C_RESET "\n",
+                   r->Data.SOA.pNameAdministrator);
+            printf("    " C_DIM "serial  :" C_RESET " %lu\n", r->Data.SOA.dwSerialNo);
+            printf("    " C_DIM "refresh :" C_RESET " %lu\n", r->Data.SOA.dwRefresh);
+            printf("    " C_DIM "retry   :" C_RESET " %lu\n", r->Data.SOA.dwRetry);
+            printf("    " C_DIM "expire  :" C_RESET " %lu\n", r->Data.SOA.dwExpire);
+            printf("    " C_DIM "min ttl :" C_RESET " %lu\n", r->Data.SOA.dwDefaultTtl);
+            break;
+        case DNS_TYPE_SRV:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " %-6s " C_RESET
+                   "TTL=" C_BLUE "%-6lu" C_RESET
+                   " prio=" C_MAGENTA "%u" C_RESET
+                   " weight=" C_MAGENTA "%u" C_RESET
+                   " port=" C_MAGENTA "%u" C_RESET
+                   " " C_YELLOW "%s" C_RESET "\n",
+                   r->pName, "SRV", r->dwTtl,
+                   r->Data.SRV.wPriority, r->Data.SRV.wWeight,
+                   r->Data.SRV.wPort, r->Data.SRV.pNameTarget);
+            break;
+        default:
+            printf("  " C_GRAY "%-22s" C_RESET C_DIM " type=%u TTL=%lu" C_RESET "\n",
+                   r->pName, r->wType, r->dwTtl);
+            break;
+    }
+}
+
+
+static int do_query(const char* host, WORD type, const char* server) {
+    PDNS_RECORD records = NULL;
+
+
+    IP4_ARRAY srv_list;
+    PIP4_ARRAY srv_ptr = NULL;
+    if (server && *server) {
+        memset(&srv_list, 0, sizeof(srv_list));
+        srv_list.AddrCount = 1;
+        srv_list.AddrArray[0] = inet_addr(server);
+        if (srv_list.AddrArray[0] == INADDR_NONE) {
+            fprintf(stderr, C_RED "[!] invalid dns server address: %s" C_RESET "\n", server);
+            return -1;
+        }
+        srv_ptr = &srv_list;
+    }
+
+    printf("\n" C_DIM "Server:  " C_RESET "%s\n",
+           (server && *server) ? server : "system default");
+    printf(C_DIM "Query:   " C_RESET C_BOLD "%s" C_RESET
+           C_DIM " (" C_RESET "%s" C_DIM ")" C_RESET "\n\n",
+           host, name_from_type(type));
+
+    DNS_STATUS st = DnsQuery_A(
+        host,
+        type,
+        DNS_QUERY_STANDARD | DNS_QUERY_BYPASS_CACHE,
+        srv_ptr,
+        &records,
+        NULL
+    );
+
+    if (st != 0) {
+        fprintf(stderr, C_RED C_BOLD "  That Bitch Got Hit!!" C_RESET "\n");
+        return -1;
+    }
+
+    int count = 0;
+    for (PDNS_RECORD r = records; r != NULL; r = r->pNext) {
+
+        if (type != DNS_TYPE_ANY && r->wType != type &&
+            !(type == DNS_TYPE_A && r->wType == DNS_TYPE_CNAME) &&
+            !(type == DNS_TYPE_AAAA && r->wType == DNS_TYPE_CNAME)) {
+            continue;
+        }
+        print_record(r);
+        count++;
+    }
+
+    if (count == 0) {
+        fprintf(stderr, C_YELLOW "  [!] no %s records returned" C_RESET "\n",
+                name_from_type(type));
+    }
+
+    DnsRecordListFree(records, DnsFreeRecordList);
+    return 0;
+}
+
+
+static int reverse_lookup(const char* ip, const char* server) {
+
+    unsigned int a, b, c, d;
+    if (sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
+        a > 255 || b > 255 || c > 255 || d > 255) {
+        fprintf(stderr, C_RED "[!] invalid ipv4 address for reverse lookup" C_RESET "\n");
+        return -1;
+    }
+    char arpa[64];
+    snprintf(arpa, sizeof(arpa), "%u.%u.%u.%u.in-addr.arpa", d, c, b, a);
+    return do_query(arpa, DNS_TYPE_PTR, server);
+}
+
+
+static void print_usage(const char* prog) {
+    printf(C_BOLD "Usage:" C_RESET "\n");
+    printf("  %s " C_DIM "[options] " C_RESET "<host>" C_DIM " [server]" C_RESET "\n");
+    printf("  %s " C_DIM "(no args = interactive mode, like real nslookup)" C_RESET "\n\n", prog);
+    printf(C_BOLD "Options:" C_RESET "\n");
+    printf("  " C_CYAN "-t <type>" C_RESET "    record type: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A)\n");
+    printf("  " C_CYAN "-s <server>" C_RESET "  custom dns server (default: system)\n");
+    printf("  " C_CYAN "-x <ip>" C_RESET "      reverse lookup (PTR) for an ipv4 address\n");
+    printf("  " C_CYAN "-h" C_RESET "           this help\n\n");
+    printf(C_BOLD "Interactive commands:" C_RESET "\n");
+    printf("  " C_CYAN "set type=<TYPE>" C_RESET "  change record type for next queries\n");
+    printf("  " C_CYAN "server <ip>" C_RESET "      change dns server\n");
+    printf("  " C_CYAN "exit" C_RESET " / " C_CYAN "quit" C_RESET "  leave the prompt\n\n");
+    printf(C_DIM "Examples:\n");
+    printf("  %s google.com\n", prog);
+    printf("  %s -t MX rhino.gg\n", prog);
+    printf("  %s -t TXT -s 1.1.1.1 cloudflare.com\n", prog);
+    printf("  %s -x 8.8.8.8\n" C_RESET, prog);
+}
+
+
+static void interactive(WORD start_type, const char* start_server) {
+    char line[512];
+    WORD cur_type = start_type ? start_type : DNS_TYPE_A;
+    char cur_server[64] = {0};
+    if (start_server) strncpy(cur_server, start_server, sizeof(cur_server) - 1);
+
+    printf(C_DIM "  interactive mode. type 'exit' to quit, '?' for help.\n\n" C_RESET);
+
+    for (;;) {
+        printf(C_BOLD C_GREEN "rhino" C_RESET C_GRAY "@" C_RESET
+               C_BOLD C_BLUE "nslookup" C_RESET C_GRAY " > " C_RESET);
+        if (!fgets(line, sizeof(line), stdin)) break;
+        line[strcspn(line, "\r\n")] = 0;
+
+
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) continue;
+
+        if (_stricmp(p, "exit") == 0 || _stricmp(p, "quit") == 0) break;
+        if (strcmp(p, "?") == 0 || _stricmp(p, "help") == 0) {
+            printf(C_DIM "  set type=A|AAAA|MX|NS|TXT|CNAME|SOA|PTR|SRV\n"
+                          "  server <ip>\n"
+                          "  <hostname>      query the current type\n"
+                          "  exit / quit\n\n" C_RESET);
+            continue;
+        }
+
+
+        if (_strnicmp(p, "set type=", 9) == 0) {
+            WORD t = type_from_name(p + 9);
+            if (t == 0) {
+                fprintf(stderr, C_RED "  [!] unknown type: %s" C_RESET "\n", p + 9);
+            } else {
+                cur_type = t;
+                printf(C_DIM "  type set to " C_RESET C_BOLD "%s" C_RESET "\n",
+                       name_from_type(cur_type));
+            }
+            continue;
+        }
+
+
+        if (_strnicmp(p, "server ", 7) == 0) {
+            const char* s = p + 7;
+            while (*s == ' ') s++;
+            if (inet_addr(s) == INADDR_NONE) {
+                fprintf(stderr, C_RED "  [!] invalid server ip: %s" C_RESET "\n", s);
+            } else {
+                strncpy(cur_server, s, sizeof(cur_server) - 1);
+                printf(C_DIM "  server set to " C_RESET C_BOLD "%s" C_RESET "\n", cur_server);
+            }
+            continue;
+        }
+
+
+        do_query(p, cur_type, *cur_server ? cur_server : NULL);
+    }
+}
+
+
+int main(int argc, char* argv[]) {
+    SetConsoleTitleA("Rhino is a God");
+    SetConsoleOutputCP(CP_UTF8);
+    enable_vt_mode();
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, C_RED "[!] WSAStartup failed" C_RESET "\n");
+        return 1;
+    }
+
+    print_title_border("Rhino's NSLookup Tool");
+
+    WORD        type   = DNS_TYPE_A;
+    const char* server = NULL;
+    const char* host   = NULL;
+    int         do_reverse = 0;
+    const char* reverse_ip = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
+            WORD t = type_from_name(argv[++i]);
+            if (t == 0) {
+                fprintf(stderr, C_RED "[!] unknown type: %s" C_RESET "\n", argv[i]);
+                pause_if_standalone();
+                WSACleanup();
+                return 1;
+            }
+            type = t;
+        }
+        else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+            server = argv[++i];
+        }
+        else if (strcmp(argv[i], "-x") == 0 && i + 1 < argc) {
+            do_reverse = 1;
+            reverse_ip = argv[++i];
+        }
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            pause_if_standalone();
+            WSACleanup();
+            return 0;
+        }
+        else if (argv[i][0] != '-') {
+            if (!host)        host   = argv[i];
+            else if (!server) server = argv[i];
+        }
+        else {
+            fprintf(stderr, C_RED "[!] unknown option: %s" C_RESET "\n", argv[i]);
+            print_usage(argv[0]);
+            pause_if_standalone();
+            WSACleanup();
+            return 1;
+        }
+    }
+
+    int rc = 0;
+    if (do_reverse) {
+        rc = reverse_lookup(reverse_ip, server);
+        pause_if_standalone();
+    } else if (host) {
+        rc = do_query(host, type, server);
+        pause_if_standalone();
+    } else {
+        interactive(type, server);
+    }
+
+    WSACleanup();
+    return rc < 0 ? 1 : 0;
+}
