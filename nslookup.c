@@ -66,9 +66,7 @@ static void remember_addr(char list[][INET6_ADDRSTRLEN], int* n, const char* s) 
 #pragma comment(lib, "dnsapi.lib")
 #endif
 
-#define C_RESET   "\x1b[0m"
 #define C_BOLD    "\x1b[1m"
-#define C_DIM     "\x1b[2m"
 #define C_RED     "\x1b[38;5;203m"
 #define C_GREEN   "\x1b[38;5;120m"
 #define C_YELLOW  "\x1b[38;5;221m"
@@ -76,12 +74,27 @@ static void remember_addr(char list[][INET6_ADDRSTRLEN], int* n, const char* s) 
 #define C_CYAN    "\x1b[38;5;87m"
 #define C_MAGENTA "\x1b[38;5;213m"
 #define C_GRAY    "\x1b[38;5;245m"
+#ifdef _WIN32
+#define C_RESET   "\x1b[0m"
+#define C_DIM     "\x1b[2m"
 #define C_BCYAN   "\x1b[96m"
 #define C_BYELLOW "\x1b[93m"
 #define C_BGREEN  "\x1b[92m"
 #define C_BMAGENTA "\x1b[95m"
+#define C_BWHITE  C_BOLD
 #define C_WHITE   "\x1b[37m"
 #define C_AMBER   "\x1b[33m"
+#else
+#define C_RESET   "\x1b[0;38;2;204;204;204m"
+#define C_DIM     "\x1b[38;2;102;102;102m"
+#define C_BCYAN   "\x1b[38;2;97;214;214m"
+#define C_BYELLOW "\x1b[38;2;249;241;165m"
+#define C_BGREEN  "\x1b[38;2;22;198;12m"
+#define C_BMAGENTA "\x1b[38;2;180;0;158m"
+#define C_BWHITE  "\x1b[1;38;2;242;242;242m"
+#define C_WHITE   "\x1b[38;2;204;204;204m"
+#define C_AMBER   "\x1b[38;2;193;156;0m"
+#endif
 
 #ifdef _WIN32
 static void enable_vt_mode(void) {
@@ -110,6 +123,7 @@ static void pause_if_standalone(void) {
 #else
 static int launched_standalone(void) { return 0; }
 static void pause_if_standalone(void) {}
+static void reset_color(void) { if (isatty(1)) printf("\x1b[0m"); }
 #endif
 
 static void print_title_border(const char* title) {
@@ -162,7 +176,7 @@ static int scheme_char(char c) {
            (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
 }
 
-
+/* bare IPv6 is left alone since it has more than one colon */
 static void normalize_target(const char* in, char* out, size_t outsz) {
     char buf[1024];
     size_t n = 0;
@@ -1054,15 +1068,15 @@ static int reverse_lookup(const char* ip, const char* server) {
 }
 
 static void print_usage(const char* prog) {
-    printf(C_BOLD "Usage:" C_RESET "\n");
+    printf(C_BWHITE "Usage:" C_RESET "\n");
     printf("  %s " C_DIM "[options] " C_RESET "<host>" C_DIM " [server]" C_RESET "\n", prog);
     printf("  %s " C_DIM "(no args = interactive mode, like real nslookup)" C_RESET "\n\n", prog);
-    printf(C_BOLD "Options:" C_RESET "\n");
+    printf(C_BWHITE "Options:" C_RESET "\n");
     printf("  " C_CYAN "-t <type>" C_RESET "    record type: A, AAAA, MX, NS, TXT, CNAME, SOA, PTR, SRV (default A and AAAA)\n");
     printf("  " C_CYAN "-s <server>" C_RESET "  custom dns server (default: system)\n");
     printf("  " C_CYAN "-x <ip>" C_RESET "      reverse lookup (PTR) for an ipv4 or ipv6 address\n");
     printf("  " C_CYAN "-h" C_RESET "           this help\n\n");
-    printf(C_BOLD "Interactive commands:" C_RESET "\n");
+    printf(C_BWHITE "Interactive commands:" C_RESET "\n");
     printf("  " C_CYAN "set type=<TYPE>" C_RESET "  change record type for next queries\n");
     printf("  " C_CYAN "server <ip>" C_RESET "      change dns server\n");
     printf("  " C_CYAN "exit" C_RESET " / " C_CYAN "quit" C_RESET "  leave the prompt\n\n");
@@ -1114,7 +1128,7 @@ static void interactive(WORD start_type, const char* start_server) {
                 fprintf(stderr, C_RED "  [!] unknown type: %s" C_RESET "\n", tname);
             } else {
                 cur_type = t;
-                printf(C_DIM "  type set to " C_RESET C_BOLD "%s" C_RESET "\n",
+                printf(C_DIM "  type set to " C_RESET C_BWHITE "%s" C_RESET "\n",
                        name_from_type(cur_type));
             }
             continue;
@@ -1134,7 +1148,7 @@ static void interactive(WORD start_type, const char* start_server) {
                 fprintf(stderr, C_RED "  [!] missing dns server" C_RESET "\n");
             } else if (server_list(server_buf, &srv_check, &srv_out) == 0) {
                 snprintf(cur_server, sizeof(cur_server), "%s", server_buf);
-                printf(C_DIM "  server set to " C_RESET C_BOLD "%s" C_RESET "\n", cur_server);
+                printf(C_DIM "  server set to " C_RESET C_BWHITE "%s" C_RESET "\n", cur_server);
             }
             continue;
         }
@@ -1178,6 +1192,7 @@ int main(int argc, char* argv[]) {
     }
 #else
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
+    atexit(reset_color);
 #endif
 
     print_title_border("Rhino's NSLookup Tool");
