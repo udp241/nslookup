@@ -37,3 +37,6 @@ or
 ```
 gcc -O2 -Wall -s nslookup.c -o nsl
 ```
+
+Discord: https://discord.gg/icmp
+Telegram: https://t.me/ncahq
